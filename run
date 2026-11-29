@@ -517,8 +517,10 @@ pf_start () {
   pf_cn=$(grep '#cn: ' "$wg_conf"| sed 's/#cn: \(.*\)/\1/')
   if [ "$PORT_FORWARDING" -eq 1 ] && [ -n "$pf_api_ip" ]; then
     echo "Starting port forward script"
+    # Redirect into a process substitution rather than a pipe so that $! (and the exit status seen by
+    # 'wait -n' in now_sleep) belongs to pf.sh itself instead of sed, which exits 0 when pf.sh fails
     /scripts/pf.sh -t "$tokenfile" -i "$pf_api_ip" -n "$pf_cn" -p "$portfile" -c "$pia_cacrt" -s "/scripts/pf_success.sh" -r "$pf_persistfile" -f wg0 \
-      | sed --unbuffered -e 's/^/[pf] /' &
+      > >(sed --unbuffered -e 's/^/[pf] /') &
     pf_pid=$!
   elif [ "$PORT_FORWARDING" -eq 1 ] && [ -z "$pf_api_ip" ]; then
     echo "Warning: Port forwarding is unavailable on this server. Try a different location."
