@@ -518,7 +518,7 @@ pf_start () {
   if [ "$PORT_FORWARDING" -eq 1 ] && [ -n "$pf_api_ip" ]; then
     echo "Starting port forward script"
     /scripts/pf.sh -t "$tokenfile" -i "$pf_api_ip" -n "$pf_cn" -p "$portfile" -c "$pia_cacrt" -s "/scripts/pf_success.sh" -r "$pf_persistfile" -f wg0 \
-      | sed --unbuffered -e 's/^/[pf] /' &
+      > >(sed --unbuffered -e 's/^/[pf] /') &
     pf_pid=$!
   elif [ "$PORT_FORWARDING" -eq 1 ] && [ -z "$pf_api_ip" ]; then
     echo "Warning: Port forwarding is unavailable on this server. Try a different location."
