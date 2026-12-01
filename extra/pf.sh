@@ -19,6 +19,9 @@
 #                               up to 2 months after which a new token will be retrieved and the forwarded
 #                               port will change
 #
+# Exit status: 1 on an unrecoverable error, 2 if PIA rejected getSignature, allowing the caller
+# to fetch a new auth token. V2 auth tokens normally do not expire, but can still be rejected.
+#
 # Examples:
 #   pf.sh -t ~/.pia-token
 #   pf.sh -t ~/.pia-token -n sydney402
@@ -51,6 +54,13 @@ fatal_error () {
   cleanup
   echo "Fatal error"
   exit 1
+}
+
+# PIA refused to issue a PF token using the supplied auth token.
+auth_error () {
+  cleanup
+  echo "Auth token rejected"
+  exit 2
 }
 
 cleanup(){
@@ -155,6 +165,8 @@ get_sig () {
   if [ "$(jq -r .status <<< "$pf_getsig")" != "OK" ]; then
     echo "getSignature error"
     echo "$pf_getsig"
+    # An API error (rather than no response) means PIA received and rejected the request.
+    [ "$(jq -r .status <<< "$pf_getsig" 2> /dev/null)" = "ERROR" ] && auth_error
     fatal_error
   fi
   [ -n "$persist_file" ] && echo "$pf_getsig" > "$persist_file"
