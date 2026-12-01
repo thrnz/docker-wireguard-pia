@@ -152,6 +152,7 @@ nftables_setup () {
 }
 
 finish () {
+  pf_retry_cancel
   [ -x "$pre_down_script" ] && run_command "$pre_down_script"
   [ -n "$PRE_DOWN" ] && run_command "$PRE_DOWN"
   [ "$PORT_FORWARDING" -eq 1 ] && pkill -f 'pf.sh'
@@ -207,7 +208,27 @@ reconnect_rule_remove () {
   unset reconnect_rule_state
 }
 
+pf_retry_cancel () {
+  if [ -n "$pf_retry_pid" ]; then
+    kill "$pf_retry_pid" 2> /dev/null
+    wait "$pf_retry_pid" 2> /dev/null
+    unset pf_retry_pid
+  fi
+}
+
+pf_retry_schedule () {
+  echo "Port forwarding authentication failed; retrying in ${pf_retry_delay}s"
+  sleep "$pf_retry_delay" &
+  pf_retry_pid=$!
+  pf_retry_delay=$((pf_retry_delay * 2))
+  [ "$pf_retry_delay" -gt 3600 ] && pf_retry_delay=3600
+}
+
 now_sleep () {
+  # Retry immediately once, then after 5/10/20/40/60 minutes until PF stays up for an hour.
+  # PORT_FATAL allows one re-auth per recovery episode; a failed auth or another rejection is fatal.
+  pf_retry_delay=300
+  local pf_reauth_attempted=0 pf_reauth_due result finished_pid
   # If we need to, keep an eye on the port forwarding script and also monitor for unresponsive endpoint
   if [ "$RECONNECT" = "1" ]; then
     endpoint_monitor &
@@ -215,21 +236,46 @@ now_sleep () {
     echo "Started endpoint monitor"
   fi
 
-  while [ -n "$pf_pid$endpoint_monitor_pid" ]; do
+  while [ -n "$pf_pid$endpoint_monitor_pid$pf_retry_pid" ]; do
+    pf_reauth_due=0
+    # -p identifies the child whose status we received, even when several children exit together.
     # shellcheck disable=SC2086
-    wait -n $endpoint_monitor_pid $pf_pid
-    local result=$?
-    # Check which pid terminated
-    if [ -n "$pf_pid" ] && ! kill -0 "$pf_pid" 2> /dev/null; then
-      if [ "$PORT_FORWARDING" = "1" ] && [ "$PORT_FATAL" = "1" ] && [ $result -ne 0 ];then
+    wait -n -p finished_pid $endpoint_monitor_pid $pf_pid $pf_retry_pid
+    result=$?
+    if [ -n "$pf_pid" ] && [ "$finished_pid" = "$pf_pid" ]; then
+      unset pf_pid
+      echo "Port forwarding script closed"
+      if [ "$result" -eq 2 ]; then
+        # A long-running worker starts a fresh recovery episode.
+        if [ "$((SECONDS - pf_started_at))" -ge 3600 ]; then
+          pf_retry_delay=300
+          pf_reauth_attempted=0
+        fi
+        if [ "$pf_reauth_attempted" -eq 0 ]; then
+          pf_reauth_due=1
+        elif [ "$PORT_FATAL" != "1" ]; then
+          pf_retry_schedule
+        else
+          echo "Port forwarding script failed after re-authentication"
+          [ -n "$endpoint_monitor_pid" ] && kill "$endpoint_monitor_pid"
+          fatal_error
+        fi
+      elif [ "$PORT_FORWARDING" = "1" ] && [ "$PORT_FATAL" = "1" ] && [ "$result" -ne 0 ]; then
         echo "Port forwarding script failed"
         [ -n "$endpoint_monitor_pid" ] && kill "$endpoint_monitor_pid"
         fatal_error
       fi
-      echo "Port forwarding script closed"
-      unset pf_pid
     fi
-    if [ -n "$endpoint_monitor_pid" ] && ! kill -0 "$endpoint_monitor_pid" 2> /dev/null && [ "$result" -ne 0 ]; then
+    if [ -n "$pf_retry_pid" ] && [ "$finished_pid" = "$pf_retry_pid" ]; then
+      unset pf_retry_pid
+      pf_reauth_due=1
+    fi
+    if [ -n "$endpoint_monitor_pid" ] && [ "$finished_pid" = "$endpoint_monitor_pid" ]; then
+      unset endpoint_monitor_pid
+      if [ "$result" -eq 0 ]; then
+        continue
+      fi
+      pf_retry_cancel
       echo "Unresponsive endpoint detected. Regenerating WireGuard config"
       if [ "$PORT_FORWARDING" = "1" ]; then
         [ -n "$pf_pid" ] && kill "$pf_pid"
@@ -286,8 +332,24 @@ now_sleep () {
 
       [ "$PORT_FORWARDING" = "1" ] && pf_start
       now_sleep
-    elif [ -n "$endpoint_monitor_pid" ] && ! kill -0 "$endpoint_monitor_pid" 2> /dev/null && [ "$result" -eq 0 ]; then
-      unset endpoint_monitor_pid
+    fi
+    if [ "$pf_reauth_due" -eq 1 ]; then
+      echo "Requesting a new auth token through WireGuard for port forwarding"
+      pf_reauth_attempted=1
+      # The permanent OUTPUT rule permits wg0. Do not add any untunnelled bypass.
+      export -n CURL_OVERRIDE_PARAMS
+      get_auth_token
+      result=$?
+      export CURL_OVERRIDE_PARAMS
+      if [ "$result" -eq 0 ]; then
+        pf_start
+      elif [ "$PORT_FATAL" = "1" ]; then
+        echo "Port forwarding re-authentication failed"
+        [ -n "$endpoint_monitor_pid" ] && kill "$endpoint_monitor_pid"
+        fatal_error
+      else
+        pf_retry_schedule
+      fi
     fi
   done
 
@@ -296,6 +358,7 @@ now_sleep () {
 }
 
 fatal_error () {
+  pf_retry_cancel
   echo "Fatal error"
   [ "$firewall_temp_state" = "1" ] && firewall_temp_remove
   [ "$reconnect_rule_state" = "1" ] && reconnect_rule_remove
@@ -316,18 +379,19 @@ gen_wgconf () {
   return "${PIPESTATUS[0]}"
 }
 
-# Unsure how long an auth token will remain valid
+# Return failure to the caller: startup is fatal, but in-tunnel PF recovery can retry.
 get_auth_token () {
   [ -r "$USER_FILE" ] && echo "Reading username from $USER_FILE" && USER=$(<"$USER_FILE")
   [ -r "$PASS_FILE" ] && echo "Reading password from $PASS_FILE" && PASS=$(<"$PASS_FILE")
-  [ -z "$PASS" ] && echo "PIA password not set. Unable to retrieve new auth token." && fatal_error
-  [ -z "$USER" ] && echo "PIA username not set. Unable to retrieve new auth token." && fatal_error
+  [ -z "$PASS" ] && echo "PIA password not set. Unable to retrieve new auth token." && return 1
+  [ -z "$USER" ] && echo "PIA username not set. Unable to retrieve new auth token." && return 1
   echo "Generating auth token"
   local token
   if ! token=$(/scripts/pia-auth.sh -u "$USER" -p "$PASS" -n "$META_CN" -i "$META_IP" -o "$META_PORT" -c "$pia_cacrt"); then
-    echo "Failed to acquire new auth token" && fatal_error
+    echo "Failed to acquire new auth token"
+    return 1
   fi
-  echo -n "$token" > "$tokenfile"
+  echo -n "$token" > "$tokenfile" || return 1
   chmod 600 "$tokenfile"
 }
 
@@ -377,7 +441,9 @@ echo "resolv.conf ExtServers: $original_extservers"
 # The script would previously save a trailing newline to $tokenfile which doesn't play well with curl's name@file url-encoding syntax
 [ -r "$tokenfile" ] && [ "$(tail -c 1 "$tokenfile" | wc -l)" -gt 0 ] && sed -zi 's/\n//g' "$tokenfile"
 
-[ ! -r "$tokenfile" ] && get_auth_token
+if [ ! -r "$tokenfile" ]; then
+  get_auth_token || fatal_error
+fi
 
 # Generate wg0.conf
 # LOC can be a single location id, or a space or comma separated list
@@ -391,7 +457,7 @@ gen_configs() {
       # Reauth and retry if auth failed
       # An auth error implies that the location id is valid and the endpoint responsive
       rm "$tokenfile"
-      get_auth_token
+      get_auth_token || fatal_error
       gen_wgconf "$location" || fatal_error
     elif [ "$result" -eq 3 ]; then
       # id not found in serverlist
@@ -522,6 +588,7 @@ pf_start () {
     /scripts/pf.sh -t "$tokenfile" -i "$pf_api_ip" -n "$pf_cn" -p "$portfile" -c "$pia_cacrt" -s "/scripts/pf_success.sh" -r "$pf_persistfile" -f wg0 \
       > >(sed --unbuffered -e 's/^/[pf] /') &
     pf_pid=$!
+    pf_started_at=$SECONDS
   elif [ "$PORT_FORWARDING" -eq 1 ] && [ -z "$pf_api_ip" ]; then
     echo "Warning: Port forwarding is unavailable on this server. Try a different location."
   fi
