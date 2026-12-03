@@ -216,11 +216,20 @@ now_sleep () {
   fi
 
   while [ -n "$pf_pid$endpoint_monitor_pid" ]; do
+    local term_pid
     # shellcheck disable=SC2086
-    wait -n $endpoint_monitor_pid $pf_pid
+    wait -n -p term_pid $endpoint_monitor_pid $pf_pid
     local result=$?
-    # Check which pid terminated
-    if [ -n "$pf_pid" ] && ! kill -0 "$pf_pid" 2> /dev/null; then
+    if [ -n "$pf_pid" ] && [ "$term_pid" = "$pf_pid" ]; then
+      # Attempt recovery for auth error, assuming an expired token. If a fresh auth token doesn't fix it then treat it as fatal
+      if [ "$PORT_FORWARDING" = "1" ] && [ "$result" = "2" ] && [ -f "${tokenfile}" ] && [ $(( $(date +%s) - $(stat -c %Y "${tokenfile}") )) -gt 3600 ]; then
+        echo "Auth error from port forwarding script. Renewing auth token."
+        export -n CURL_OVERRIDE_PARAMS
+        get_auth_token
+        local auth_result=$?
+        export CURL_OVERRIDE_PARAMS
+        [ "$auth_result" -eq 0 ] && pf_start && continue
+      fi
       if [ "$PORT_FORWARDING" = "1" ] && [ "$PORT_FATAL" = "1" ] && [ $result -ne 0 ];then
         echo "Port forwarding script failed"
         [ -n "$endpoint_monitor_pid" ] && kill "$endpoint_monitor_pid"
@@ -229,7 +238,7 @@ now_sleep () {
       echo "Port forwarding script closed"
       unset pf_pid
     fi
-    if [ -n "$endpoint_monitor_pid" ] && ! kill -0 "$endpoint_monitor_pid" 2> /dev/null && [ "$result" -ne 0 ]; then
+    if [ -n "$endpoint_monitor_pid" ] && [ "$term_pid" = "$endpoint_monitor_pid" ] && [ "$result" -ne 0 ]; then
       echo "Unresponsive endpoint detected. Regenerating WireGuard config"
       if [ "$PORT_FORWARDING" = "1" ]; then
         [ -n "$pf_pid" ] && kill "$pf_pid"
@@ -320,14 +329,14 @@ gen_wgconf () {
 get_auth_token () {
   [ -r "$USER_FILE" ] && echo "Reading username from $USER_FILE" && USER=$(<"$USER_FILE")
   [ -r "$PASS_FILE" ] && echo "Reading password from $PASS_FILE" && PASS=$(<"$PASS_FILE")
-  [ -z "$PASS" ] && echo "PIA password not set. Unable to retrieve new auth token." && fatal_error
-  [ -z "$USER" ] && echo "PIA username not set. Unable to retrieve new auth token." && fatal_error
+  [ -z "$PASS" ] && echo "PIA password not set. Unable to retrieve new auth token." && return 1
+  [ -z "$USER" ] && echo "PIA username not set. Unable to retrieve new auth token." && return 1
   echo "Generating auth token"
   local token
   if ! token=$(/scripts/pia-auth.sh -u "$USER" -p "$PASS" -n "$META_CN" -i "$META_IP" -o "$META_PORT" -c "$pia_cacrt"); then
-    echo "Failed to acquire new auth token" && fatal_error
+    echo "Failed to acquire new auth token" && return 1
   fi
-  echo -n "$token" > "$tokenfile"
+  echo -n "$token" > "$tokenfile" || return 1
   chmod 600 "$tokenfile"
 }
 
@@ -377,7 +386,7 @@ echo "resolv.conf ExtServers: $original_extservers"
 # The script would previously save a trailing newline to $tokenfile which doesn't play well with curl's name@file url-encoding syntax
 [ -r "$tokenfile" ] && [ "$(tail -c 1 "$tokenfile" | wc -l)" -gt 0 ] && sed -zi 's/\n//g' "$tokenfile"
 
-[ ! -r "$tokenfile" ] && get_auth_token
+[ -r "$tokenfile" ] || get_auth_token || fatal_error
 
 # Generate wg0.conf
 # LOC can be a single location id, or a space or comma separated list
@@ -391,7 +400,7 @@ gen_configs() {
       # Reauth and retry if auth failed
       # An auth error implies that the location id is valid and the endpoint responsive
       rm "$tokenfile"
-      get_auth_token
+      get_auth_token || fatal_error
       gen_wgconf "$location" || fatal_error
     elif [ "$result" -eq 3 ]; then
       # id not found in serverlist
@@ -518,7 +527,7 @@ pf_start () {
   if [ "$PORT_FORWARDING" -eq 1 ] && [ -n "$pf_api_ip" ]; then
     echo "Starting port forward script"
     /scripts/pf.sh -t "$tokenfile" -i "$pf_api_ip" -n "$pf_cn" -p "$portfile" -c "$pia_cacrt" -s "/scripts/pf_success.sh" -r "$pf_persistfile" -f wg0 \
-      | sed --unbuffered -e 's/^/[pf] /' &
+      > >(sed --unbuffered -e 's/^/[pf] /') &
     pf_pid=$!
   elif [ "$PORT_FORWARDING" -eq 1 ] && [ -z "$pf_api_ip" ]; then
     echo "Warning: Port forwarding is unavailable on this server. Try a different location."

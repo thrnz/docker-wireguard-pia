@@ -19,6 +19,11 @@
 #                               up to 2 months after which a new token will be retrieved and the forwarded
 #                               port will change
 #
+# Exit codes:
+# 0: Clean exit
+# 1: Anything else
+# 2: Auth error
+#
 # Examples:
 #   pf.sh -t ~/.pia-token
 #   pf.sh -t ~/.pia-token -n sydney402
@@ -50,6 +55,7 @@
 fatal_error () {
   cleanup
   echo "Fatal error"
+  [ -n "$1" ] && exit "$1"
   exit 1
 }
 
@@ -155,6 +161,7 @@ get_sig () {
   if [ "$(jq -r .status <<< "$pf_getsig")" != "OK" ]; then
     echo "getSignature error"
     echo "$pf_getsig"
+    jq -e '.status == "ERROR" and .message == "Login failed!"' <<< "$pf_getsig" >/dev/null 2>&1 && fatal_error 2
     fatal_error
   fi
   [ -n "$persist_file" ] && echo "$pf_getsig" > "$persist_file"
