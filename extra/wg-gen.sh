@@ -291,7 +291,7 @@ Endpoint = $wg_ip:$server_port
 CONFF
 
   # Store the info needed for port forwarding as comments in the generated config for later use if needed
-  if [ "$port_forward_avail" -eq 1 ]; then
+  if [ "$port_forward_avail" -eq 1 ] || [ "${location}" = "manual" ]; then
     echo "#cn: $wg_cn" >> "$wg_out"
     echo "#pf api ip: $pfapi_ip" >> "$wg_out"
   fi
