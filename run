@@ -359,7 +359,7 @@ nftables_setup
 original_nameserver=$(grep -im 1 '^nameserver' /etc/resolv.conf |cut -F2)
 outgoing_iface=$(ip -4 route show default | awk '/default/ {print $5}' | head -1)
 outgoing_iface_dns_incomplete=$(ip -4 route get "$original_nameserver" | head -1 | sed 's/.*dev \([^ ]*\) .*/\1/')
-outgoing_iface_dns=$(ip link | grep $outgoing_iface_dns_incomplete | sed -e 's/.*: \(.*\):.*/\1/')
+outgoing_iface_dns=$(ip -o link show $outgoing_iface_dns_incomplete | awk -F': ' '{print $2}')
 # Setting --interface to an address rather than a name seems to be needed for --local-port to work
 outgoing_addr=$(ip -4 -o addr show "$outgoing_iface" | awk '{print $4}' | cut -d "/" -f 1)
 # ExtServers is present in resolv.conf from Docker 26.0 and exposes the dns servers used by docker's internal
